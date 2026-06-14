@@ -1,0 +1,15 @@
+[package]
+name = "fleet-sim-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lock-free concurrent fleet cancellation simulator using conservation law"
+
+[dependencies]
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
