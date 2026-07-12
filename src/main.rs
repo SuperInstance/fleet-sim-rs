@@ -14,24 +14,27 @@ use std::time::Instant;
 #[repr(align(64))] // Cache-line aligned to prevent false sharing
 #[derive(Clone, Copy, Debug)]
 struct TernarySignal {
-    valence: i8,      // -1, 0, +1
+    valence: i8, // -1, 0, +1
     magnitude: f64,
-    agent_id: u64,
 }
 
 /// Conservation state
 #[derive(Clone, Copy, Debug)]
 struct ConservationState {
-    gamma: f64,   // coupling cost
-    eta: f64,     // value delivered
-    c: f64,       // capacity = gamma + eta
+    gamma: f64, // coupling cost
+    eta: f64,   // value delivered
+    c: f64,     // capacity = gamma + eta
 }
 
 impl ConservationState {
     fn compute(signals: &[TernarySignal]) -> Self {
         let n = signals.len() as f64;
         if n == 0.0 {
-            return Self { gamma: 0.0, eta: 1.0, c: 1.0 };
+            return Self {
+                gamma: 0.0,
+                eta: 1.0,
+                c: 1.0,
+            };
         }
 
         let (gamma_sum, eta_sum) = signals
@@ -60,61 +63,108 @@ fn delta_theory(n: usize) -> f64 {
     (1.0 / n.sqrt()) * (1.0 - 3.0 / (2.0 * n))
 }
 
-/// Run Monte Carlo simulation with n_agents over n_trials
+/// Run a Monte Carlo simulation of `n_agents` over `n_trials`, seeded from a
+/// wall-clock nanosecond base so each process run differs. Each trial draws an
+/// **independent** stream: the base seed is mixed with the trial index via
+/// SplitMix64, so two trials launched in the same nanosecond on different rayon
+/// workers no longer collide into identical sequences.
 fn monte_carlo(n_agents: usize, n_trials: usize) -> f64 {
+    let base_seed = seed_from_clock();
+    monte_carlo_seeded(n_agents, n_trials, base_seed)
+}
+
+/// Deterministic, testable Monte Carlo core. Returns the mean cancellation
+/// fraction in `[0, 1]`, where cancellation for one trial is
+/// `1 - |Σ signals| / n_agents`.
+fn monte_carlo_seeded(n_agents: usize, n_trials: usize, base_seed: u64) -> f64 {
+    if n_agents == 0 || n_trials == 0 {
+        return 0.0;
+    }
+
     let valid = AtomicU64::new(0);
     let total_cancel = AtomicU64::new(0); // fixed-point: cancel * 1_000_000
 
-    (0..n_trials).into_par_iter().for_each(|_| {
-        let mut rng = xorshift::XorShift::new();
+    (0..n_trials).into_par_iter().for_each(|trial| {
+        // Distinct, well-mixed 128-bit state per trial → independent streams.
+        let mut rng = xorshift::XorShift128Plus::from_seed(base_seed.wrapping_add(trial as u64));
         let mut raw_sum: f64 = 0.0;
 
         for _ in 0..n_agents {
-            let v = rng.next() % 3;
+            let v = rng.next_u64() % 3;
             raw_sum += (v as f64) - 1.0; // -1, 0, +1
         }
 
         let solo = n_agents as f64;
         let aggregate = raw_sum.abs();
-        let cancel = if solo > 0.0 { 1.0 - aggregate / solo } else { 0.0 };
+        let cancel = 1.0 - aggregate / solo; // solo > 0 guaranteed above
 
         total_cancel.fetch_add((cancel * 1_000_000.0) as u64, Ordering::Relaxed);
         valid.fetch_add(1, Ordering::Relaxed);
     });
 
     let v = valid.load(Ordering::Relaxed) as f64;
-    if v > 0.0 {
-        total_cancel.load(Ordering::Relaxed) as f64 / v / 1_000_000.0
-    } else {
-        0.0
-    }
+    total_cancel.load(Ordering::Relaxed) as f64 / v / 1_000_000.0
 }
 
-/// Simple xorshift RNG (no std dependency, thread-local)
+/// A nanosecond-granularity base seed, never zero (xorshift128+ state must be
+/// non-zero to avoid a degenerate all-zero stream).
+fn seed_from_clock() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0x9E3779B97F4A7C15);
+    nanos.max(1)
+}
+
+/// Xorshift128+ PRNG (the algorithm behind V8's `Math.random`) with SplitMix64
+/// seeding. 128-bit state, two 64-bit words. Thread-local: each rayon worker
+/// owns its instance, so there is no shared mutable state and no locking.
 mod xorshift {
-    pub struct XorShift {
-        state: u64,
+    /// Xorshift128+ generator state.
+    pub struct XorShift128Plus {
+        s: [u64; 2],
     }
 
-    impl XorShift {
-        pub fn new() -> Self {
-            // Seed from thread hash + cycle counter
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos() as u64;
+    impl XorShift128Plus {
+        /// Build a generator from an arbitrary 64-bit seed. SplitMix64 expands
+        /// the seed into two well-mixed 64-bit state words, so even linearly
+        /// related seeds (`seed`, `seed+1`, `seed+2`, ...) produce uncorrelated
+        /// streams, and the all-zero state (the only degenerate seed) is
+        /// avoided.
+        pub fn from_seed(seed: u64) -> Self {
+            let mut sm = SplitMix64::new(seed);
             Self {
-                state: seed.wrapping_mul(0x2545F4914F6CDD1D).max(1),
+                s: [sm.next_u64(), sm.next_u64()],
             }
         }
 
-        pub fn next(&mut self) -> u64 {
-            let mut x = self.state;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.state = x;
-            x
+        /// Advance the generator and return the next 64-bit pseudo-random value.
+        pub fn next_u64(&mut self) -> u64 {
+            let mut s1 = self.s[0];
+            let s0 = self.s[1];
+            self.s[0] = s0;
+            s1 ^= s1 << 23; // a
+            self.s[1] = s1 ^ s0 ^ (s1 >> 17) ^ (s0 >> 26); // b, c
+            self.s[0].wrapping_add(self.s[1]) // returned sum
+        }
+    }
+
+    /// SplitMix64 — used only to turn a 64-bit seed into two mixed state words.
+    struct SplitMix64 {
+        state: u64,
+    }
+
+    impl SplitMix64 {
+        fn new(state: u64) -> Self {
+            Self { state }
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
+            let mut z = self.state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
         }
     }
 }
@@ -127,7 +177,12 @@ fn main() {
 
     println!(
         "{:<12} {:<14} {:<14} {:<14} {:<12} {:<12}\n{}",
-        "Fleet", "delta_th", "delta_emp", "Cancel%", "Error%", "Time(ms)",
+        "Fleet",
+        "delta_th",
+        "delta_emp",
+        "Cancel%",
+        "Error%",
+        "Time(ms)",
         "-".repeat(78)
     );
 
@@ -138,7 +193,11 @@ fn main() {
 
         let dt = delta_theory(n);
         let ct = 1.0 - dt;
-        let err = if ct > 0.0 { (measured - ct).abs() / ct * 100.0 } else { 0.0 };
+        let err = if ct > 0.0 {
+            (measured - ct).abs() / ct * 100.0
+        } else {
+            0.0
+        };
 
         println!(
             "{:<12} {:<14.6} {:<14.6} {:<14.4} {:<12.4} {:<12.1}",
@@ -161,7 +220,6 @@ fn main() {
             .map(|i| TernarySignal {
                 valence: ((i % 3) - 1) as i8,
                 magnitude: 1.0,
-                agent_id: i as u64,
             })
             .collect();
 
