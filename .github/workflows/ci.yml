@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  # Prevent Cargo from fetching extra data; this repo has no network deps to build.
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check:
+    name: fmt + clippy + test + build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+
+      - name: Print toolchain
+        run: |
+          cargo --version
+          rustc --version
+
+      # This crate uses edition = "2024" (stable since Rust 1.85).
+      - name: Verify edition is supported
+        run: |
+          rustc --edition 2024 --version >/dev/null
+
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: cargo test
+        run: cargo test --all-targets --locked
+
+      # The simulator is a release-oriented binary; make sure --release builds.
+      - name: cargo build --release
+        run: cargo build --release --locked
